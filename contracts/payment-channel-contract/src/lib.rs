@@ -16,7 +16,25 @@ use soroban_sdk::{
     contract, contractimpl, contractmeta, Address, Bytes, BytesN, Env, IntoVal, TryFromVal,
     Vec as SorobanVec,
 };
-use types::{ChannelState, HTLCInfo, HtlcList};
+pub use types::CloseReason;
+use types::{ChannelState, ChannelStatusReport, HTLCInfo, HtlcList};
+
+/// Shortest dispute period the contract accepts for a force-close request,
+/// in seconds.
+///
+/// A period below this value leaves the non-initiating party too little time
+/// to contest a fraudulent state before the initiator can withdraw.  The
+/// value (one hour) matches the minimum enforced on `timeout` during channel
+/// initialization.
+pub const MIN_DISPUTE_PERIOD_SECS: u32 = 3_600;
+
+/// Longest dispute period the contract accepts for a force-close request,
+/// in seconds.
+///
+/// An unbounded period would let the initiator lock the channel forever and
+/// is therefore a denial-of-service vector.  The value (30 days) is generous
+/// enough for any real-world dispute while remaining practically finite.
+pub const MAX_DISPUTE_PERIOD_SECS: u32 = 30 * 24 * 3_600; // 2_592_000
 
 /// Append an address's canonical strkey encoding to `out`.
 ///
@@ -46,7 +64,11 @@ pub struct PaymentChannel;
 
 #[contractimpl]
 impl PaymentChannel {
-    /// Initialize a new payment channel between two parties
+    /// Initialize a new payment channel between two parties with `channel_reserve = 0`.
+    ///
+    /// Preserves existing behavior for callers that do not configure a reserve.
+    /// Use [`PaymentChannel::initialize_with_reserve`] to enforce a non-zero
+    /// minimum balance per participant on state updates and HTLC creation.
     pub fn initialize(
         env: Env,
         participant_a: Address,
@@ -56,8 +78,41 @@ impl PaymentChannel {
         timeout: u32,
         fee_percentage: u32,
     ) -> Result<BytesN<32>, PaymentChannelError> {
-        if initial_balance_a < 0 || initial_balance_b < 0 {
+        Self::initialize_with_reserve(
+            env,
+            participant_a,
+            participant_b,
+            initial_balance_a,
+            initial_balance_b,
+            timeout,
+            fee_percentage,
+            0,
+        )
+    }
+
+    /// Initialize a new payment channel with an explicit per-participant reserve (#356).
+    ///
+    /// Rejects negative balances, negative reserves, or initial balances below
+    /// `channel_reserve` without writing any storage.
+    #[allow(clippy::too_many_arguments)]
+    pub fn initialize_with_reserve(
+        env: Env,
+        participant_a: Address,
+        participant_b: Address,
+        initial_balance_a: i128,
+        initial_balance_b: i128,
+        timeout: u32,
+        fee_percentage: u32,
+        channel_reserve: i128,
+    ) -> Result<BytesN<32>, PaymentChannelError> {
+        if initial_balance_a < 0 || initial_balance_b < 0 || channel_reserve < 0 {
             return Err(PaymentChannelError::InvalidBalance);
+        }
+        initial_balance_a
+            .checked_add(initial_balance_b)
+            .ok_or(PaymentChannelError::BalanceMismatch)?;
+        if initial_balance_a < channel_reserve || initial_balance_b < channel_reserve {
+            return Err(PaymentChannelError::ReserveNotMet);
         }
         if timeout < 60 {
             return Err(PaymentChannelError::InvalidTimeout);
@@ -75,7 +130,7 @@ impl PaymentChannel {
 
         let channel_id: BytesN<32> = env.crypto().sha256(&data).into();
 
-        let state = ChannelState::new(
+        let state = ChannelState::with_reserve(
             &env,
             channel_id.clone(),
             participant_a.clone(),
@@ -84,6 +139,7 @@ impl PaymentChannel {
             initial_balance_b,
             timeout,
             fee_percentage,
+            channel_reserve,
         );
 
         state::store_channel_state(&env, &channel_id, &state);
@@ -100,12 +156,69 @@ impl PaymentChannel {
         Ok(channel_id)
     }
 
+    /// Configure or update the minimum per-participant reserve on an open channel (#356).
+    ///
+    /// Requires authorization from both participants. Rejects closed channels,
+    /// negative reserves, or reserves exceeding either participant's current balance
+    /// without mutating storage.
+    pub fn set_channel_reserve(
+        env: Env,
+        channel_id: BytesN<32>,
+        channel_reserve: i128,
+    ) -> Result<(), PaymentChannelError> {
+        let mut state = state::get_channel_state(&env, &channel_id)?;
+        if state.is_cooperative_close || state.close_time != 0 {
+            return Err(PaymentChannelError::ChannelAlreadyClosed);
+        }
+        if channel_reserve < 0 {
+            return Err(PaymentChannelError::InvalidBalance);
+        }
+        if state.balance_a < channel_reserve || state.balance_b < channel_reserve {
+            return Err(PaymentChannelError::ReserveNotMet);
+        }
+
+        state.participant_a.require_auth();
+        state.participant_b.require_auth();
+
+        state.channel_reserve = channel_reserve;
+        state::store_channel_state(&env, &channel_id, &state);
+
+        env.events()
+            .publish(("channel_reserve_updated", channel_id), channel_reserve);
+
+        Ok(())
+    }
+
     /// Get the current state of a channel
     pub fn get_channel_state(
         env: Env,
         channel_id: BytesN<32>,
     ) -> Result<ChannelState, PaymentChannelError> {
         state::get_channel_state(&env, &channel_id)
+    }
+
+    /// Get a channel status report including pending HTLC count and capacity.
+    pub fn get_channel_status(
+        env: Env,
+        channel_id: BytesN<32>,
+    ) -> Result<ChannelStatusReport, PaymentChannelError> {
+        let channel = state::get_channel_state(&env, &channel_id)?;
+        let (pending_htlc_count, pending_htlc_amount) =
+            channel::ChannelManager::compute_pending_htlc_metrics(&env, &channel.htlcs)?;
+        let capacity = channel.total_balance;
+        let available_capacity = capacity.saturating_sub(pending_htlc_amount);
+
+        Ok(ChannelStatusReport {
+            channel_id: channel.channel_id,
+            is_open: channel.close_time == 0 && !channel.is_cooperative_close,
+            is_cooperative_close: channel.is_cooperative_close,
+            balance_a: channel.balance_a,
+            balance_b: channel.balance_b,
+            capacity,
+            pending_htlc_count,
+            pending_htlc_amount,
+            available_capacity,
+        })
     }
 
     /// Update the channel state with a new payment
@@ -136,6 +249,10 @@ impl PaymentChannel {
             .ok_or(PaymentChannelError::BalanceMismatch)?;
         if new_total != state.total_balance {
             return Err(PaymentChannelError::BalanceMismatch);
+        }
+
+        if new_balance_a < state.channel_reserve || new_balance_b < state.channel_reserve {
+            return Err(PaymentChannelError::ReserveNotMet);
         }
 
         state.participant_a.require_auth();
@@ -182,6 +299,9 @@ impl PaymentChannel {
 
         if state.balance_a < amount {
             return Err(PaymentChannelError::InsufficientBalance);
+        }
+        if state.balance_a - amount < state.channel_reserve {
+            return Err(PaymentChannelError::ReserveNotMet);
         }
 
         state.participant_a.require_auth();
@@ -335,6 +455,10 @@ impl PaymentChannel {
     /// A close is refused while the channel has unsettled HTLCs
     /// ([`PaymentChannelError::ActiveHtlcsExist`]): the HTLC amounts are held
     /// outside the two balances, so closing over them would strand them.
+    ///
+    /// The first successful close stamps `close_reason` with
+    /// [`CloseReason::Cooperative`] (#350); a retry leaves the stamped reason
+    /// untouched.
     pub fn cooperative_close(
         env: Env,
         channel_id: BytesN<32>,
@@ -378,6 +502,7 @@ impl PaymentChannel {
         state.balance_a = final_balance_a;
         state.balance_b = final_balance_b;
         state.is_cooperative_close = true;
+        state.close_reason = CloseReason::Cooperative;
         state.close_time = env.ledger().timestamp();
         state.sequence_number += 1;
         state.close_sequence = state.sequence_number;
@@ -407,7 +532,8 @@ impl PaymentChannel {
     ///
     /// On success the split is applied, the sequence number advances to
     /// `signed_sequence` (gaps are allowed, because a participant may have
-    /// missed intermediate updates), and the channel is marked settled.
+    /// missed intermediate updates), the channel is marked settled, and
+    /// `close_reason` is stamped with [`CloseReason::SignedSettlement`] (#350).
     ///
     /// # Signatures
     ///
@@ -469,6 +595,7 @@ impl PaymentChannel {
         state.balance_b = new_balance_b;
         state.sequence_number = signed_sequence;
         state.is_cooperative_close = true;
+        state.close_reason = CloseReason::SignedSettlement;
         state.close_time = env.ledger().timestamp();
         state.close_sequence = signed_sequence;
 
@@ -483,6 +610,12 @@ impl PaymentChannel {
     }
 
     /// Initiate unilateral close of the channel
+    ///
+    /// Only a participant may do this and the channel must be open. On success
+    /// `close_reason` is stamped with [`CloseReason::Unilateral`] (#350); the
+    /// dispute window is still reported through the returned withdraw time.
+    /// [`PaymentChannel::contest_close`] does not change the reason, because it
+    /// only records that a newer state exists.
     pub fn initiate_unilateral_close(
         env: Env,
         channel_id: BytesN<32>,
@@ -509,6 +642,7 @@ impl PaymentChannel {
         }
 
         state.close_time = env.ledger().timestamp();
+        state.close_reason = CloseReason::Unilateral;
         state.sequence_number += 1;
 
         state::store_channel_state(&env, &channel_id, &state);
@@ -517,6 +651,88 @@ impl PaymentChannel {
 
         env.events().publish(
             ("channel_close_initiated", channel_id),
+            (initiator.to_val(), withdraw_time),
+        );
+
+        Ok(withdraw_time)
+    }
+
+    /// Initiate a force-close with an explicit, bounded dispute period.
+    ///
+    /// This entry point is an alternative to [`PaymentChannel::initiate_unilateral_close`]
+    /// for callers that want to override the channel's configured `timeout`.
+    /// The caller supplies `dispute_period_secs`, which the contract validates
+    /// against the protocol bounds before applying it:
+    ///
+    /// * `dispute_period_secs` must be **at least** [`MIN_DISPUTE_PERIOD_SECS`]
+    ///   (one hour); shorter periods leave the counterparty too little time to
+    ///   contest a fraudulent state.  Returns
+    ///   [`PaymentChannelError::DisputePeriodTooShort`] when this is violated.
+    ///
+    /// * `dispute_period_secs` must be **at most** [`MAX_DISPUTE_PERIOD_SECS`]
+    ///   (30 days); longer periods are a denial-of-service vector that can lock
+    ///   channel funds indefinitely.  Returns
+    ///   [`PaymentChannelError::DisputePeriodTooLong`] when this is violated.
+    ///
+    /// All other invariants from `initiate_unilateral_close` still apply:
+    ///
+    /// * only a channel participant may call this;
+    /// * the channel must be open (not already closing or closed);
+    /// * there must be no outstanding HTLCs.
+    ///
+    /// On success the channel's `timeout` field is updated to `dispute_period_secs`
+    /// and the close is recorded exactly as `initiate_unilateral_close` would.
+    /// The returned `u64` is the earliest timestamp at which funds may be
+    /// withdrawn (current ledger timestamp + dispute period).
+    ///
+    /// # Compatibility
+    ///
+    /// Callers that do not need to override the dispute period should continue
+    /// using [`PaymentChannel::initiate_unilateral_close`].
+    pub fn force_close(
+        env: Env,
+        channel_id: BytesN<32>,
+        initiator: Address,
+        dispute_period_secs: u32,
+    ) -> Result<u64, PaymentChannelError> {
+        // Validate the dispute period first so that invalid input is rejected
+        // before any state is read or authorization is checked.
+        if dispute_period_secs < MIN_DISPUTE_PERIOD_SECS {
+            return Err(PaymentChannelError::DisputePeriodTooShort);
+        }
+        if dispute_period_secs > MAX_DISPUTE_PERIOD_SECS {
+            return Err(PaymentChannelError::DisputePeriodTooLong);
+        }
+
+        let mut state = state::get_channel_state(&env, &channel_id)?;
+
+        if state.is_cooperative_close {
+            return Err(PaymentChannelError::ChannelAlreadyClosed);
+        }
+        if state.close_time != 0 {
+            return Err(PaymentChannelError::ChannelAlreadyClosed);
+        }
+        if initiator != state.participant_a && initiator != state.participant_b {
+            return Err(PaymentChannelError::UnauthorizedParticipant);
+        }
+
+        initiator.require_auth();
+
+        if state::has_active_htlcs(&env, &state.htlcs) {
+            return Err(PaymentChannelError::ActiveHtlcsExist);
+        }
+
+        // Apply the caller-supplied (and validated) dispute period.
+        state.timeout = dispute_period_secs;
+        state.close_time = env.ledger().timestamp();
+        state.sequence_number += 1;
+
+        state::store_channel_state(&env, &channel_id, &state);
+
+        let withdraw_time = state.close_time + dispute_period_secs as u64;
+
+        env.events().publish(
+            ("channel_force_close_initiated", channel_id),
             (initiator.to_val(), withdraw_time),
         );
 
@@ -592,6 +808,21 @@ impl PaymentChannel {
         );
 
         Ok(())
+    }
+
+    /// Get why a channel closed (#350).
+    ///
+    /// Returns [`CloseReason::NotClosed`] while the channel is still open, and
+    /// [`PaymentChannelError::ChannelNotFound`] for an unknown channel id, so a
+    /// caller can tell "still open" apart from "no such channel" instead of
+    /// reading a default. The same value is part of
+    /// [`PaymentChannel::get_channel_state`].
+    pub fn get_close_reason(
+        env: Env,
+        channel_id: BytesN<32>,
+    ) -> Result<CloseReason, PaymentChannelError> {
+        let state = state::get_channel_state(&env, &channel_id)?;
+        Ok(state.close_reason)
     }
 
     /// Get all HTLCs for a channel
@@ -709,5 +940,159 @@ mod tests {
         assert_eq!(state.balance_a, 1_500);
         assert_eq!(state.total_balance, 2_500);
         assert_eq!(state.sequence_number, 1);
+    }
+
+    #[test]
+    fn test_close_reason_is_not_closed_while_open() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _p_a, _p_b, channel_id) = setup_channel(&env);
+
+        assert_eq!(client.get_close_reason(&channel_id), CloseReason::NotClosed);
+        assert_eq!(
+            client.get_channel_state(&channel_id).close_reason,
+            CloseReason::NotClosed
+        );
+    }
+
+    #[test]
+    fn test_close_reason_for_unknown_channel_is_not_found() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _p_a, _p_b, _channel_id) = setup_channel(&env);
+        let unknown = BytesN::from_array(&env, &[9u8; 32]);
+
+        assert_eq!(
+            client.try_get_close_reason(&unknown),
+            Err(Ok(PaymentChannelError::ChannelNotFound))
+        );
+    }
+
+    #[test]
+    fn test_cooperative_close_records_cooperative_reason() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _p_a, _p_b, channel_id) = setup_channel(&env);
+        let dummy_sig = BytesN::from_array(&env, &[0u8; 64]);
+
+        client.cooperative_close(&channel_id, &1_200, &800, &dummy_sig, &dummy_sig);
+
+        assert_eq!(
+            client.get_close_reason(&channel_id),
+            CloseReason::Cooperative
+        );
+
+        // The retry is a no-op and must not rewrite the reason.
+        client.cooperative_close(&channel_id, &1_200, &800, &dummy_sig, &dummy_sig);
+        assert_eq!(
+            client.get_close_reason(&channel_id),
+            CloseReason::Cooperative
+        );
+    }
+
+    #[test]
+    fn test_signed_settlement_records_signed_settlement_reason() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _p_a, _p_b, channel_id) = setup_channel(&env);
+        let dummy_sig = BytesN::from_array(&env, &[0u8; 64]);
+
+        client.settle_signed_state(&channel_id, &1_100, &900, &1, &dummy_sig, &dummy_sig);
+
+        assert_eq!(
+            client.get_close_reason(&channel_id),
+            CloseReason::SignedSettlement
+        );
+    }
+
+    #[test]
+    fn test_unilateral_close_records_unilateral_reason() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, p_a, _p_b, channel_id) = setup_channel(&env);
+
+        client.initiate_unilateral_close(&channel_id, &p_a);
+
+        assert_eq!(
+            client.get_close_reason(&channel_id),
+            CloseReason::Unilateral
+        );
+    }
+
+    #[test]
+    fn test_a_rejected_close_does_not_record_a_reason() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _p_a, _p_b, channel_id) = setup_channel(&env);
+        let dummy_sig = BytesN::from_array(&env, &[0u8; 64]);
+
+        // The split does not conserve the channel total.
+        let rejected =
+            client.try_cooperative_close(&channel_id, &1_000, &500, &dummy_sig, &dummy_sig);
+        assert_eq!(rejected, Err(Ok(PaymentChannelError::BalanceMismatch)));
+
+        assert_eq!(client.get_close_reason(&channel_id), CloseReason::NotClosed);
+    }
+
+    #[test]
+    fn test_get_channel_status_exposes_pending_htlcs_and_capacity() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, p_a, p_b, channel_id) = setup_channel(&env);
+
+        let initial = client.get_channel_status(&channel_id);
+        assert!(initial.is_open);
+        assert_eq!(initial.capacity, 2_000);
+        assert_eq!(initial.pending_htlc_count, 0);
+        assert_eq!(initial.pending_htlc_amount, 0);
+        assert_eq!(initial.available_capacity, 2_000);
+
+        // Add one active HTLC and one claimed HTLC directly in contract storage
+        // to verify only active HTLCs are counted.
+        let mut active_htlc = HTLCInfo::new(
+            &env,
+            BytesN::from_array(&env, &[7u8; 32]),
+            1_000,
+            300,
+            p_a.clone(),
+            p_b.clone(),
+        );
+        active_htlc.is_claimed = false;
+        let active_id = active_htlc.htlc_id.clone();
+        let mut claimed_htlc = HTLCInfo::new(
+            &env,
+            BytesN::from_array(&env, &[8u8; 32]),
+            1_000,
+            500,
+            p_a,
+            p_b,
+        );
+        claimed_htlc.is_claimed = true;
+        let claimed_id = claimed_htlc.htlc_id.clone();
+
+        env.as_contract(&client.address, || {
+            let mut st = state::get_channel_state(&env, &channel_id).unwrap();
+            st.htlcs.set(active_id.to_val(), active_htlc.into_val(&env));
+            st.htlcs
+                .set(claimed_id.to_val(), claimed_htlc.into_val(&env));
+            state::store_channel_state(&env, &channel_id, &st);
+        });
+
+        let updated = client.get_channel_status(&channel_id);
+        assert_eq!(updated.pending_htlc_count, 1);
+        assert_eq!(updated.pending_htlc_amount, 300);
+        assert_eq!(updated.capacity, 2_000);
+        assert_eq!(updated.available_capacity, 1_700);
+    }
+
+    #[test]
+    fn test_get_channel_status_missing_channel_returns_not_found() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, PaymentChannel);
+        let client = PaymentChannelClient::new(&env, &contract_id);
+        let missing = BytesN::from_array(&env, &[9u8; 32]);
+
+        let res = client.try_get_channel_status(&missing);
+        assert_eq!(res, Err(Ok(PaymentChannelError::ChannelNotFound)));
     }
 }

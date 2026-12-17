@@ -28,9 +28,10 @@ copied from, and (b) making a single key insufficient to move funds.
 |---------|-----------------|---------|
 | Source control | A key pasted into a config, test, or doc | `security secrets` (CI gate), `.gitignore` |
 | Shell history | `wallet recover "<phrase>"` typed at a prompt | Prefer `--phrase-file`/env input; clear history in shared shells |
+| Terminal output | Recovery phrase or `S…` key left in the scrollback after `wallet generate` | Secrets are hidden by default; displaying them requires the explicit `--show-secret` confirmation (issue #328) |
 | Process arguments | `wallet sign <S…>` visible in `ps`, `/proc/<pid>/cmdline` | Redacting `Debug` prevents logging it; args are still visible to the same user |
 | Logs and CI output | `{:?}` of a command or wallet struct | Redacting `Debug` impls in `wallet.rs` and `cli.rs` |
-| Error messages | A rejected key echoed back in the error | `decode_secret` masks the input |
+| Error messages | A rejected key echoed back in the error | Every CLI error is passed through `error::redact_secret_material` before printing; `decode_secret` also masks its own input (issue #331) |
 | Build output | `target/` copied into a release artifact | `target/` is build-only; publish `dist/*.wasm` from `scripts/reproducible-build.sh` |
 | Developer laptops | Plaintext key file in a synced folder | Cold storage (see §4) |
 
@@ -66,9 +67,17 @@ audit_log_retention_days = 365
 
 ## 3. Handling the recovery phrase
 
-`stellar-toolkit wallet generate` prints a 24-word phrase **once** and warns that
-it is shown only once. It is the backup: the `S…` key can be re-derived from it,
-and nothing can re-derive the phrase.
+`stellar-toolkit wallet generate` derives a 24-word phrase and prints only the
+account id unless you add `--show-secret`. With that flag the phrase and the
+`S…` key are displayed once, with a warning that they are shown only once. The
+phrase is the backup: the `S…` key can be re-derived from it, and nothing can
+re-derive the phrase.
+
+The default is masked on purpose. A phrase printed into a terminal is a phrase
+in the scrollback, in the tmux buffer and in any session recording; requiring a
+second, explicit flag means displaying it is a decision rather than a side
+effect of generating a wallet. `--show-secret` is the confirmation — it is not
+implied by any other flag or environment variable.
 
 Rules:
 
@@ -186,6 +195,32 @@ be able to strand an account.
    deployed code is the code that was reviewed.
 4. Record the incident; the audit log retention in `config/prod.toml` is 365
    days precisely so this is possible after the fact.
+
+### Periodic secret rotation audit
+
+Run this audit on a fixed schedule (for example quarterly) and after any
+change of operator, so rotation is checked rather than assumed. Record the date
+and outcome in the deployment audit log.
+
+1. **Inventory.** List every secret the deployment depends on: signer keys on
+   each account and contract-admin role, any keystore files
+   (§8), and any credential configured outside this repository (CI or
+   hosting settings). Nothing in `.github/workflows/` should reference a
+   `secrets.*` value for signing; a workflow that does is a finding.
+2. **Age.** For each item, note when it was last rotated. Anything older than
+   the interval you committed to is due. A signer that has never been rotated is
+   treated as due.
+3. **Exposure.** Run `stellar-toolkit security secrets` on the reviewed commit
+   and a history scanner (`gitleaks` or `trufflehog`), because the built-in
+   scan has no history mode (see *Known limitations*). Any hit means follow the
+   exposed-key steps above, not just deletion.
+4. **Rotate what is due**, using the add-then-remove order from the first list
+   in this section, and re-run `scripts/verify-bytecode.sh` afterwards.
+5. **Verify revocation.** Confirm on-chain that the old signer is no longer on
+   the account and that the thresholds still match `config/prod.toml`.
+6. **Record.** Append the audit result and any rotations to
+   `logs/deployment-audit.log`, and keep the log for the 365-day retention
+   window.
 
 ---
 

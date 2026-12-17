@@ -87,6 +87,10 @@ impl AmmFactory {
     }
 
     /// Create a new constant-product pair; anyone may call (permissionless pool creation).
+    ///
+    /// Deployed pools use `AmmPool`'s constant-product curve with a fixed 0.3%
+    /// (30 basis points, `997 / 1000` parts per thousand) swap and flash-swap fee,
+    /// floor rounding (truncation toward zero) on swap outputs and LP shares, and no factory protocol fee.
     pub fn create_pair(env: Env, token_a: Address, token_b: Address) -> Address {
         assert!(token_a != token_b, "identical");
         let (t0, t1) = sort_tokens(token_a.clone(), token_b.clone());
@@ -106,7 +110,16 @@ impl AmmFactory {
         let salt = pair_salt(&env, &t0, &t1);
         let factory = env.current_contract_address();
         let pool = env.deployer().with_current_contract(salt).deploy(wasm_hash);
-        AmmPoolClient::new(&env, &pool).initialize(&factory, &t0, &t1);
+        let client = AmmPoolClient::new(&env, &pool);
+        client.initialize(&factory, &t0, &t1);
+        // A pool is only usable if it starts empty: a non-zero reserve here
+        // would mean the factory shipped accounting it never funded, and every
+        // quote derived from it would be wrong from the first swap (#399).
+        let (reserve_a, reserve_b) = client.get_reserves();
+        assert!(
+            reserve_a == 0 && reserve_b == 0,
+            "new pool must start with empty reserves"
+        );
         env.storage().instance().set(&DataKey::Pair(pk), &pool);
         pool
     }
@@ -242,7 +255,8 @@ mod test {
         let b = Address::generate(&env);
         let c = Address::generate(&env);
         let (a0, a1) = sort_tokens(a.clone(), b.clone());
-        let (b0, b1) = sort_tokens(b, a);
+        // `Address` is not `Copy`; each use after the first needs its own clone.
+        let (b0, b1) = sort_tokens(b, a.clone());
         let (c0, c1) = sort_tokens(a, c);
 
         assert_eq!(pair_salt(&env, &a0, &a1), pair_salt(&env, &b0, &b1));

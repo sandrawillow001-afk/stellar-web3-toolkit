@@ -37,15 +37,21 @@ stellar-toolkit deploy ./contracts/my_contract --network testnet
 stellar-toolkit verify <contract_id>
 
 # Wallet commands (end-user onboarding)
-stellar-toolkit wallet generate                # new recovery phrase + keypair
-stellar-toolkit wallet recover "<phrase>"     # restore a keypair from a phrase
-stellar-toolkit wallet fund <G...>            # fund an account on testnet (Friendbot)
-stellar-toolkit wallet sign <S...> <tx_hex>   # sign a message/transaction envelope
+stellar-toolkit wallet generate                 # new keypair; secrets stay hidden
+stellar-toolkit wallet generate --show-secret   # ...after explicitly confirming nobody is watching
+stellar-toolkit wallet recover "<phrase>"       # restore a keypair from a phrase
+stellar-toolkit wallet recover "<phrase>" --show-secret
+stellar-toolkit wallet fund <G...>              # fund an account on testnet (Friendbot)
+stellar-toolkit wallet sign <S...> <tx_hex>     # sign a message/transaction envelope
 ```
 
 ```bash
 # Wrapped command overview (respects $COLUMNS)
 stellar-toolkit help
+
+# Generate shell completions for top-level commands (bash, zsh, fish, powershell)
+stellar-toolkit completions bash
+stellar-toolkit completions zsh --out ~/.zsh/completions/_stellar-toolkit
 
 # Scaffold a contract project, then lint it (CI friendly)
 stellar-toolkit scaffold new amm-pool --out target/scaffold/amm-pool
@@ -54,8 +60,10 @@ stellar-toolkit scaffold lint --dir contracts/amm-pool
 # Estimate Soroban fees and plan fee bumps
 stellar-toolkit gas estimate --instructions 250000 --bump-percent 100
 
-# Inspect contract state page by page
+# Inspect contract state page by page, or export the whole result as JSON
 stellar-toolkit inspect state --contract <C...> --page-size 20
+stellar-toolkit inspect state --contract <C...> --output target/state.json
+stellar-toolkit inspect state --input target/state.json --json
 
 # Validate the dev/test/prod deploy configs against their contract
 stellar-toolkit env validate
@@ -125,11 +133,15 @@ The `wallet` command gives end users a self-contained way to interact with
 toolkit contracts:
 
 - **Recovery phrase backup** – `wallet generate` mints a cryptographically random
-  24-word BIP-39 recovery phrase and shows the derived Stellar secret key (`S…`)
-  and account id (`G…`). Keep the phrase somewhere safe; it is shown only once.
+  24-word BIP-39 recovery phrase and derives the Stellar secret key (`S…`) and
+  account id (`G…`). By default it prints only the account id: the phrase and the
+  secret key are replaced by `<hidden>` until you re-run with `--show-secret`,
+  which is the explicit confirmation to display them. When revealed, write the
+  phrase down and keep it somewhere safe.
 - **Recovery** – `wallet recover "<phrase>"` re-derives the same keypair from an
-  existing phrase. The phrase checksum is validated first, so a mistyped phrase
-  is rejected before any key is derived.
+  existing phrase, and follows the same hidden-by-default rule. The phrase
+  checksum is validated first, so a mistyped phrase is rejected before any key
+  is derived.
 - **Key derivation** – keys are derived with BIP-39 plus SLIP-0010 hardened
   Ed25519 derivation at `m/44'/148'/0'`, the standard Stellar path.
 - **Gas funding** – `wallet fund <G…>` tops up a testnet account through the
@@ -179,8 +191,12 @@ See [GitHub Issues](https://github.com/Kevin737866/stellar-web3-toolkit/issues) 
 - [Swap Timeout Boundary](docs/SWAP_TIMEOUT_BOUNDARY.md) - The off-by-one timeout ledger that separates the preimage path from the refund path, and the refund-before-timeout error (Issue #396)
 - [Breach Evidence Validation](docs/BREACH_EVIDENCE_VALIDATION.md) - The invariants a breach must satisfy before the watchtower submits a justice transaction (Issue #371)
 - [Watchtower Storage Health Checks](docs/WATCHTOWER_STORAGE_HEALTH.md) - Probe storage backends, alert on failure, and recover pending justice actions safely (Issue #375)
+- [Watchtower Operator Key and Data Recovery](docs/WATCHTOWER_OPERATOR_RECOVERY.md) - Signed recovery bundles, key rotation and the operator restore runbook (Issue #377)
 - [Horizon Record Pagination](docs/HORIZON_PAGINATION.md) - Cursor walking for Horizon collections, with loop and page-limit bounds (Issue #191)
+- [Route Policy Failure Reporting](docs/ROUTE_POLICY_FAILURE_REPORTING.md) - Explain which candidate route failed a policy check and why (Issue #365)
 - [Cargo Audit Allowlist](docs/CARGO_AUDIT_ALLOWLIST.md) - Triaged advisories with reasons and expiries, checked in CI (Issue #185)
+- [DID Core Conformance Fixtures](docs/DID_CORE_CONFORMANCE_FIXTURES.md) - Deterministic DID document and resolver serialization fixtures (Issue #347)
+- [Keeper Execution Budgets](docs/KEEPER_EXECUTION_BUDGETS.md) - Per-strategy operation, instruction, and ledger budgets for keeper runs (Issue #486)
 - [Soroban Documentation](https://soroban.stellar.org/)
 - [Stellar Developers](https://developers.stellar.org/)
 - [Rust Documentation](https://doc.rust-lang.org/)
